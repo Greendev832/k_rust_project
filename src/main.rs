@@ -372,7 +372,11 @@ fn main() {
 
     let targets = load_targets("tar_addresses.json");
     let thread_count = init_worker_threads();
-    println!("INFO: Rayon threads: {} (physical cores)", thread_count);
+    let lane_count = if gpu2.is_some() { 2 } else { 1 };
+    println!(
+        "INFO: Rayon threads: {} (physical cores), GPU lanes: {}",
+        thread_count, lane_count
+    );
 
     let cp_initial = Checkpoint::load();
     if cp_initial.current.is_some() || !cp_initial.completed_labels.is_empty() {
