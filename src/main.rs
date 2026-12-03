@@ -17,7 +17,7 @@ use std::sync::{mpsc, Arc};
 use std::time::Instant;
 
 const LOG_INTERVAL_SECS: u64 = 60;
-const BATCH_SIZE: usize = 2000000;
+const BATCH_SIZE: usize = 800000;
 const MEM_LIMIT_MB: u64 = 8 * 1024;
 
 #[derive(Debug, Deserialize)]
