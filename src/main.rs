@@ -138,11 +138,120 @@ fn flush_progress(
     }
 }
 
-/// One worker per physical core. SMT plus a multi-lane RC4 shares the same
-/// store ports and pushes the package into a lower clock.
-fn init_worker_threads() -> usize {
-    let n = physical_core_count();
-    match rayon::ThreadPoolBuilder::new().num_threads(n).build_global() {
+struct CorePlan {
+    /// One logical CPU per physical core. RC4 stays off the sibling thread.
+    worker_cpu: Vec<usize>,
+    /// Sibling CPUs reserved for each GPU lane. Empty when topology is unknown.
+    lane_cpus: Vec<Vec<usize>>,
+}
+
+fn core_plan(nlanes: usize) -> CorePlan {
+    #[cfg(target_os = "linux")]
+    {
+        let groups = physical_core_cpus();
+        let mut lane_cpus: Vec<Vec<usize>> = groups
+            .iter()
+            .rev()
+            .filter(|g| g.len() >= 2)
+            .take(nlanes)
+            .map(|g| vec![g[1]])
+            .collect();
+        if lane_cpus.len() == nlanes && !groups.is_empty() {
+            lane_cpus.reverse();
+            return CorePlan {
+                worker_cpu: groups.iter().map(|g| g[0]).collect(),
+                lane_cpus,
+            };
+        }
+    }
+    let _ = nlanes;
+    CorePlan {
+        worker_cpu: Vec::new(),
+        lane_cpus: Vec::new(),
+    }
+}
+
+/// Logical CPUs of one physical core, in CPU-id order. The first runs RC4.
+/// The second stays free so a lane can wake without preempting that RC4.
+#[cfg(target_os = "linux")]
+fn physical_core_cpus() -> Vec<Vec<usize>> {
+    let mut map: std::collections::BTreeMap<(String, String), Vec<usize>> =
+        std::collections::BTreeMap::new();
+    let Ok(cpus) = std::fs::read_dir("/sys/devices/system/cpu") else {
+        return Vec::new();
+    };
+    for ent in cpus.flatten() {
+        let name = ent.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("cpu") || !name[3..].bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(id) = name[3..].parse::<usize>() else {
+            continue;
+        };
+        let core = std::fs::read_to_string(ent.path().join("topology/core_id"));
+        let pkg = std::fs::read_to_string(ent.path().join("topology/physical_package_id"));
+        if let (Ok(core), Ok(pkg)) = (core, pkg) {
+            map.entry((pkg.trim().to_owned(), core.trim().to_owned()))
+                .or_default()
+                .push(id);
+        }
+    }
+    let mut groups: Vec<Vec<usize>> = map.into_values().collect();
+    for g in &mut groups {
+        g.sort_unstable();
+    }
+    groups
+}
+
+fn pin_current(cpus: &[usize]) {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        if cpus.is_empty() {
+            return;
+        }
+        let mut set = std::mem::zeroed();
+        libc::CPU_ZERO(&mut set);
+        for &cpu in cpus {
+            if cpu < libc::CPU_SETSIZE as usize {
+                libc::CPU_SET(cpu, &mut set);
+            }
+        }
+        let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = cpus;
+    }
+}
+
+/// One RC4 worker per physical core, pinned to that core's first thread.
+/// SMT plus a second RC4 shares the same store ports and lowers the clocks.
+fn init_worker_threads(worker_cpus: &[usize]) -> usize {
+    let n = if worker_cpus.is_empty() {
+        physical_core_count()
+    } else {
+        worker_cpus.len()
+    };
+    let built = if worker_cpus.is_empty() {
+        rayon::ThreadPoolBuilder::new().num_threads(n).build_global()
+    } else {
+        let cpus = worker_cpus.to_vec();
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(n)
+            .spawn_handler(move |thread| {
+                let cpu = cpus.get(thread.index()).copied();
+                std::thread::Builder::new().spawn(move || {
+                    if let Some(cpu) = cpu {
+                        pin_current(&[cpu]);
+                    }
+                    thread.run();
+                })?;
+                Ok(())
+            })
+            .build_global()
+    };
+    match built {
         Ok(()) => n,
         Err(_) => rayon::current_num_threads(),
     }
@@ -229,8 +338,10 @@ fn spawn_gpu_lane(
     rw: Arc<ResultWriter>,
     scalar_tx: mpsc::SyncSender<Vec<u8>>,
     ks_tx: mpsc::SyncSender<Vec<[u8; 32]>>,
+    lane_cpus: Vec<usize>,
 ) -> std::thread::JoinHandle<GpuWorkerOut> {
     std::thread::spawn(move || {
+        pin_current(&lane_cpus);
         // One spare pubkey buffer: the next multiply runs while this batch is compared.
         // The compare is a first-byte filter plus a full 32-byte check on the few that pass.
         let (job_tx, job_rx) = mpsc::sync_channel::<ScanJob>(1);
@@ -239,7 +350,9 @@ fn spawn_gpu_lane(
         let _ = buf_tx.send(vec![0u8; BATCH_SIZE * 33]);
         let scan_tx = match_tx.clone();
         let ks_back = ks_tx.clone();
+        let scanner_cpus = lane_cpus.clone();
         let scanner = std::thread::spawn(move || {
+            pin_current(&scanner_cpus);
             let buckets = x_buckets(&target_r);
             while let Ok(job) = job_rx.recv() {
                 let ks = job.ks;
@@ -416,12 +529,20 @@ fn main() {
     };
 
     let targets = load_targets("tar_addresses.json");
-    let thread_count = init_worker_threads();
     let lane_count = if gpu2.is_some() { 2 } else { 1 };
-    println!(
-        "INFO: Rayon threads: {} (physical cores), GPU lanes: {}",
-        thread_count, lane_count
-    );
+    let plan = core_plan(lane_count);
+    let thread_count = init_worker_threads(&plan.worker_cpu);
+    if plan.lane_cpus.is_empty() {
+        println!(
+            "INFO: Rayon threads: {} (physical cores), GPU lanes: {}",
+            thread_count, lane_count
+        );
+    } else {
+        println!(
+            "INFO: Rayon threads: {} (one per core), GPU lanes: {}, lane cpus: {:?}",
+            thread_count, lane_count, plan.lane_cpus
+        );
+    }
 
     let cp_initial = Checkpoint::load();
     if cp_initial.current.is_some() || !cp_initial.completed_labels.is_empty() {
@@ -548,7 +669,8 @@ fn main() {
         let scalar_rx = Arc::new(Mutex::new(scalar_rx));
         let ks_rx = Arc::new(Mutex::new(ks_rx));
         let mut gpu_handles = Vec::with_capacity(nlanes);
-        for (lane_gpu, rx) in lanes.into_iter().zip(lane_rx) {
+        for (lane_i, (lane_gpu, rx)) in lanes.into_iter().zip(lane_rx).enumerate() {
+            let lane_cpus = plan.lane_cpus.get(lane_i).cloned().unwrap_or_default();
             gpu_handles.push(spawn_gpu_lane(
                 lane_gpu,
                 rx,
@@ -559,6 +681,7 @@ fn main() {
                 Arc::clone(&result_writer),
                 scalar_tx.clone(),
                 ks_tx.clone(),
+                lane_cpus,
             ));
         }
         drop(block_tx);
