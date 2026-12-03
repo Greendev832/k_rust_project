@@ -17,7 +17,7 @@ use std::sync::{mpsc, Arc};
 use std::time::Instant;
 
 const LOG_INTERVAL_SECS: u64 = 60;
-const BATCH_SIZE: usize = 500000;
+const BATCH_SIZE: usize = 2_000_000;
 const _: () = assert!(BATCH_SIZE % 2 == 0);
 const MEM_LIMIT_MB: u64 = 8 * 1024;
 
@@ -453,7 +453,8 @@ fn main() {
 
         let resumed_arc = Arc::new(resumed);
 
-        let (batch_tx, batch_rx) = mpsc::sync_channel::<GpuBatch>((2 * thread_count).max(2));
+        // One batch is 128MB. Depth 4 keeps both GPU lanes fed without holding gigabytes.
+        let (batch_tx, batch_rx) = mpsc::sync_channel::<GpuBatch>(4);
         // Matches are rare. An unbounded channel cannot stall the GPU thread
         // while the main thread is still joining it.
         let (match_tx, match_rx) = mpsc::channel::<GpuResult>();
