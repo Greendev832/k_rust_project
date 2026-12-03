@@ -520,16 +520,24 @@ fn main() {
     }
     println!("INFO: GPU self-test PASSED\n");
 
-    let gpu2 = match gpu.another() {
-        Ok(g) => Some(Arc::new(g)),
-        Err(e) => {
-            eprintln!("WARNING: second GPU context unavailable ({e}) — one lane");
-            None
+    // Two calls still leave SMs idle during each call's copy. A third call
+    // keeps a kernel resident through that gap. Same device, same multiply.
+    let mut extra_gpus = Vec::new();
+    for n in 2..=3 {
+        match gpu.another() {
+            Ok(g) => extra_gpus.push(Arc::new(g)),
+            Err(e) => {
+                eprintln!(
+                    "WARNING: GPU context {n} unavailable ({e}) — {} lane(s)",
+                    1 + extra_gpus.len()
+                );
+                break;
+            }
         }
-    };
+    }
 
     let targets = load_targets("tar_addresses.json");
-    let lane_count = if gpu2.is_some() { 2 } else { 1 };
+    let lane_count = 1 + extra_gpus.len();
     let plan = core_plan(lane_count);
     let thread_count = init_worker_threads(&plan.worker_cpu);
     if plan.lane_cpus.is_empty() {
@@ -623,17 +631,15 @@ fn main() {
 
         let resumed_arc = Arc::new(resumed);
 
-        // One batch is 128MB. Depth 4 keeps both GPU lanes fed without holding gigabytes.
-        let (batch_tx, batch_rx) = mpsc::sync_channel::<GpuBatch>(4);
+        // One batch is 128MB. Depth 6 keeps three lanes fed without holding gigabytes.
+        let (batch_tx, batch_rx) = mpsc::sync_channel::<GpuBatch>(6);
         // Matches are rare. An unbounded channel cannot stall the GPU thread
         // while the main thread is still joining it.
         let (match_tx, match_rx) = mpsc::channel::<GpuResult>();
         let (block_tx, block_rx) = mpsc::sync_channel::<(u64, BlockStatus)>(4096);
 
         let mut lanes: Vec<Arc<GpuCtx>> = vec![Arc::clone(&gpu)];
-        if let Some(g) = &gpu2 {
-            lanes.push(Arc::clone(g));
-        }
+        lanes.extend(extra_gpus.iter().cloned());
         let nlanes = lanes.len();
         let mut lane_tx = Vec::with_capacity(nlanes);
         let mut lane_rx = Vec::with_capacity(nlanes);
