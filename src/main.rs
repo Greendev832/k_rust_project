@@ -183,6 +183,29 @@ fn logical_cpus() -> usize {
     std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
 }
 
+fn x_buckets(targets: &[[u8; 32]]) -> [Vec<[u8; 32]>; 256] {
+    let mut buckets: [Vec<[u8; 32]>; 256] = std::array::from_fn(|_| Vec::new());
+    for t in targets {
+        buckets[t[0] as usize].push(*t);
+    }
+    buckets
+}
+
+fn for_each_x_hit(out: &[u8], count: usize, buckets: &[Vec<[u8; 32]>; 256], mut f: impl FnMut(usize, [u8; 32])) {
+    let n = count.min(out.len() / 33);
+    for i in 0..n {
+        let start = i * 33 + 1;
+        let bucket = &buckets[out[start] as usize];
+        if bucket.is_empty() {
+            continue;
+        }
+        let r = &out[start..start + 32];
+        if let Some(t) = bucket.iter().find(|t| t.as_slice() == r) {
+            f(i, *t);
+        }
+    }
+}
+
 fn spawn_gpu_lane(
     gpu: Arc<GpuCtx>,
     batch_rx: mpsc::Receiver<GpuBatch>,
@@ -193,28 +216,27 @@ fn spawn_gpu_lane(
     rw: Arc<ResultWriter>,
 ) -> std::thread::JoinHandle<GpuWorkerOut> {
     std::thread::spawn(move || {
-        let (job_tx, job_rx) = mpsc::sync_channel::<ScanJob>(1);
-        let (buf_tx, buf_rx) = mpsc::sync_channel::<Vec<u8>>(1);
+        // Two spare pubkey buffers. The next multiply starts while the
+        // previous batch is still being compared, and the compare only
+        // looks at x-coordinates whose first byte is one of the targets.
+        let (job_tx, job_rx) = mpsc::sync_channel::<ScanJob>(2);
+        let (buf_tx, buf_rx) = mpsc::channel::<Vec<u8>>();
         let (done_tx, done_rx) = mpsc::channel::<()>();
+        let _ = buf_tx.send(vec![0u8; BATCH_SIZE * 33]);
         let _ = buf_tx.send(vec![0u8; BATCH_SIZE * 33]);
         let scan_tx = match_tx.clone();
         let scanner = std::thread::spawn(move || {
+            let buckets = x_buckets(&target_r);
             while let Ok(job) = job_rx.recv() {
-                for i in 0..job.count {
-                    let start = i * 33 + 1;
-                    let r = &job.out[start..start + 32];
-                    if target_r.iter().any(|t| t.as_slice() == r) {
-                        let mut r_arr = [0u8; 32];
-                        r_arr.copy_from_slice(r);
-                        let k_arr = job.ks[i];
-                        let persisted = rw.persist(&label, &k_arr, &r_arr);
-                        let _ = scan_tx.send(GpuResult {
-                            k: k_arr,
-                            r: r_arr,
-                            persisted,
-                        });
-                    }
-                }
+                for_each_x_hit(&job.out, job.count, &buckets, |i, r_arr| {
+                    let k_arr = job.ks[i];
+                    let persisted = rw.persist(&label, &k_arr, &r_arr);
+                    let _ = scan_tx.send(GpuResult {
+                        k: k_arr,
+                        r: r_arr,
+                        persisted,
+                    });
+                });
                 let _ = buf_tx.send(job.out);
                 let _ = done_tx.send(());
             }
@@ -881,6 +903,23 @@ mod tests {
         assert_eq!(s, raw);
         let bytes = crate::kgen::decimal_to_bytes32(&s);
         assert_ne!(bytes, [0u8; 32]);
+    }
+
+    #[test]
+    fn x_hit_finds_only_exact_target() {
+        let target = [0x11u8; 32];
+        let mut near = target;
+        near[31] = 0x22;
+        let other = [0x33u8; 32];
+        let buckets = super::x_buckets(&[target]);
+        let mut out = vec![0u8; 33 * 3];
+        out[1..33].copy_from_slice(&near);
+        out[33] = 0x02;
+        out[34..66].copy_from_slice(&target);
+        out[67..99].copy_from_slice(&other);
+        let mut hits = Vec::new();
+        super::for_each_x_hit(&out, 3, &buckets, |i, r| hits.push((i, r)));
+        assert_eq!(hits, vec![(1, target)]);
     }
 
     #[test]
