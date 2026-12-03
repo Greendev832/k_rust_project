@@ -1,0 +1,697 @@
+use rayon::prelude::*;
+use k_rust_project::blocks::{enumerate_blocks, Block};
+use k_rust_project::checkpoint::{
+    ensure_target_progress, mark_target_completed_if_complete, record_blocks_done,
+    spawn_flusher, Checkpoint, SharedCheckpoint,
+};
+use k_rust_project::gpu::{self, GpuCtx};
+use k_rust_project::kgen;
+use k_rust_project::lock::InstanceLock;
+use k_rust_project::monitor::MemoryMonitor;
+use k_rust_project::result::{ResultWriter, RESULT_FILE};
+use serde::Deserialize;
+use k_rust_project::signal;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::Instant;
+
+const LOG_INTERVAL_SECS: u64 = 60;
+const BATCH_SIZE: usize = 10_000;
+const MEM_LIMIT_MB: u64 = 8 * 1024;
+
+#[derive(Debug, Deserialize)]
+struct TargetEntry {
+    label: String,
+    time: u64,
+    target: Vec<serde_json::Value>,
+    #[serde(default)]
+    speed: u8,
+    backtime: u64
+}
+
+fn load_targets(path: &str) -> Vec<(String, u64, Vec<[u8; 32]>, u8, u64)> {
+    let data = std::fs::read_to_string(path).expect("failed to read tar_addresses.json");
+    let entries: Vec<TargetEntry> =
+        serde_json::from_str(&data).expect("failed to parse tar_addresses.json");
+    entries
+        .into_iter()
+        .map(|e| {
+            let targets: Vec<[u8; 32]> = e
+                .target
+                .iter()
+                .map(|v| {
+                    let s = match v {
+                        serde_json::Value::Number(n) => n.to_string(),
+                        serde_json::Value::String(s) => s.clone(),
+                        _ => panic!("target entries must be numbers or strings"),
+                    };
+                    kgen::decimal_to_bytes32(&s)
+                })
+                .collect();
+            (e.label, e.time, targets, e.speed, e.backtime)
+        })
+        .collect()
+}
+
+struct GpuBatch {
+    block_start: u64,
+    /// True for the final batch of a block (all k for this block have been sent).
+    is_last: bool,
+    /// True if the CPU abandoned the block midway (memory/stop). GPU treats it as Failed.
+    abandoned: bool,
+    scalars: Vec<u8>,
+    ks: Vec<[u8; 32]>,
+}
+
+struct GpuResult {
+    k: [u8; 32],
+    r: [u8; 32],
+    persisted: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlockStatus {
+    Ok,
+    GpuFailed,
+    Abandoned,
+}
+
+struct GpuWorkerOut {
+    processed: u64,
+    unrecoverable: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flush_progress(
+    delta: u64,
+    progress: &AtomicU64,
+    last_log: &AtomicU64,
+    start: Instant,
+    total_base: u64,
+    blocks_done: u64,
+    blocks_total: u64,
+) {
+    if delta > 0 {
+        progress.fetch_add(delta, Ordering::Relaxed);
+    }
+    let slot = start.elapsed().as_secs() / LOG_INTERVAL_SECS;
+    if slot == 0 {
+        return;
+    }
+    loop {
+        let logged = last_log.load(Ordering::Relaxed);
+        if slot <= logged {
+            break;
+        }
+        if last_log
+            .compare_exchange(logged, slot, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            let session = progress.load(Ordering::Relaxed);
+            let elapsed = start.elapsed();
+            let rate = session as f64 / elapsed.as_secs_f64();
+            let pct = if blocks_total > 0 {
+                (blocks_done as f64 / blocks_total as f64) * 100.0
+            } else {
+                0.0
+            };
+            println!(
+                "  [progress] session={} total={} | blocks {}/{} ({:.1}%) | {:?} | {:.0}/s",
+                session,
+                total_base + session,
+                blocks_done,
+                blocks_total,
+                pct,
+                elapsed,
+                rate
+            );
+            break;
+        }
+    }
+}
+
+fn main() {
+    let _lock = match InstanceLock::acquire() {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("ERROR: {}", e);
+            return;
+        }
+    };
+
+    let gpu = match GpuCtx::new() {
+        Ok(g) => Arc::new(g),
+        Err(e) => {
+            eprintln!("ERROR: GPU init failed: {}", e);
+            return;
+        }
+    };
+
+    println!("=== GPU self-test ===");
+    if !gpu::self_test(&gpu) {
+        eprintln!("ERROR: GPU self-test FAILED — aborting");
+        return;
+    }
+    println!("INFO: GPU self-test PASSED\n");
+
+    let targets = load_targets("tar_addresses.json");
+    let thread_count = rayon::current_num_threads();
+    println!("INFO: Rayon threads: {}", thread_count);
+
+    let cp_initial = Checkpoint::load();
+    if cp_initial.current.is_some() || !cp_initial.completed_labels.is_empty() {
+        println!(
+            "INFO: resuming — {} completed target(s), current={:?}, cumulative computed={}",
+            cp_initial.completed_labels.len(),
+            cp_initial.current.as_ref().map(|c| &c.label),
+            cp_initial.total_computed,
+        );
+    } else {
+        println!("INFO: fresh start (no checkpoint)");
+    }
+    let shared_cp = SharedCheckpoint::new(cp_initial);
+    let flusher = spawn_flusher(Arc::clone(&shared_cp));
+    // install_signals(Arc::clone(&shared_cp));
+    signal::install(Arc::clone(&shared_cp));
+
+    let mem = MemoryMonitor::new(MEM_LIMIT_MB);
+    let mem_handle = mem.spawn();
+
+    let result_writer = Arc::new(ResultWriter::new(RESULT_FILE));
+    let mut stopped_early = false;
+
+    for (label, end_time, target_r, speed, backtime) in targets {
+        if shared_cp.should_stop() {
+            break;
+        }
+        if shared_cp.snapshot().completed_labels.contains(&label) {
+            println!("=== Skipping (already completed): {} ===", label);
+            continue;
+        }
+
+        println!("=== Processing: {} ===", label);
+        let label_arc = Arc::new(label.clone());
+
+        let temp_ms: u64 = backtime * 60 * 1000;
+        let t1_start: u64 = 10;
+        let t1_end: u64 = 110;
+        let (t2_start, t2_end) = if speed == 1 {
+            (20u64, 100u64)
+        } else {
+            (200u64, 400u64)
+        };
+        let start_time_base = end_time - temp_ms;
+        let start = Instant::now();
+
+        let start_usize = start_time_base as usize;
+        let end_usize = end_time as usize;
+        let range_len = end_usize.saturating_sub(start_usize) as u64;
+        if range_len == 0 {
+            println!("  WARNING: empty range for this target, skipping\n");
+            continue;
+        }
+
+        let n_chunks = (thread_count as u64 * 8).min(range_len).max(1);
+        let blocks = Arc::new(enumerate_blocks(start_time_base, end_time, n_chunks));
+        let blocks_total = blocks.len() as u64;
+
+        let seed_to_k_factor = 1000u64 * (t1_end - t1_start) * (t2_end - t2_start);
+
+        let (resumed, was_resumed) = ensure_target_progress(
+            &shared_cp,
+            &label,
+            start_time_base,
+            end_time,
+            n_chunks,
+        );
+        if was_resumed {
+            println!(
+                "  resuming: {}/{} block(s) done ({:.1}%)",
+                resumed.total(),
+                blocks_total,
+                (resumed.total() as f64 / blocks_total as f64) * 100.0,
+            );
+        }
+        shared_cp.mark_dirty();
+        shared_cp.flush_if_dirty();
+
+        let resumed_arc = Arc::new(resumed);
+
+        let (batch_tx, batch_rx) = mpsc::sync_channel::<GpuBatch>((2 * thread_count).max(2));
+        // Matches are rare. An unbounded channel cannot stall the GPU thread
+        // while the main thread is still joining it.
+        let (match_tx, match_rx) = mpsc::channel::<GpuResult>();
+        let (block_tx, block_rx) = mpsc::sync_channel::<(u64, BlockStatus)>(4096);
+
+        let gpu_t = Arc::clone(&gpu);
+        let target_r_t = target_r.clone();
+        let label_gpu = Arc::clone(&label_arc);
+        let rw_gpu = Arc::clone(&result_writer);
+        let gpu_handle = std::thread::spawn(move || -> GpuWorkerOut {
+            let mut out_buf = vec![0u8; BATCH_SIZE * 33];
+            let mut processed: u64 = 0;
+            // Several CPU workers submit batches at once, so blocks are interleaved.
+            // Failure is remembered per block and reported only when that block ends.
+            let mut open: HashMap<u64, bool> = HashMap::new();
+            let mut unrecoverable = false;
+
+            loop {
+                let batch = match batch_rx.recv() {
+                    Ok(b) => b,
+                    Err(_) => break,
+                };
+
+                let mut gpu_failed = open.get(&batch.block_start).copied().unwrap_or(false);
+                let count = batch.ks.len();
+                if count > 0 {
+                    let scalars_ok = count.checked_mul(32) == Some(batch.scalars.len());
+                    let out_bytes = count.checked_mul(33);
+                    if !scalars_ok || out_bytes.is_none() {
+                        eprintln!(
+                            "WARNING: malformed GPU batch on block {} (count={})",
+                            batch.block_start, count
+                        );
+                        gpu_failed = true;
+                    } else {
+                        let need = out_bytes.unwrap();
+                        if out_buf.len() < need {
+                            out_buf.resize(need, 0);
+                        }
+                        let mut ret =
+                            gpu_t.mul_batch(batch.scalars.as_ptr(), count, out_buf.as_mut_ptr());
+                        if ret != 0 {
+                            eprintln!(
+                                "WARNING: GPU batch failed (ret={}) on block {} — retrying",
+                                ret, batch.block_start
+                            );
+                            ret = gpu_t.mul_batch(
+                                batch.scalars.as_ptr(),
+                                count,
+                                out_buf.as_mut_ptr(),
+                            );
+                        }
+                        if ret != 0 {
+                            eprintln!(
+                                "WARNING: GPU batch failed (ret={}) on block {}",
+                                ret, batch.block_start
+                            );
+                            gpu_failed = true;
+                            if !gpu_t.maybe_recover() {
+                                unrecoverable = true;
+                            }
+                        } else {
+                            gpu_t.report_success();
+                            for i in 0..count {
+                                let r = &out_buf[i * 33 + 1..i * 33 + 33];
+                                if target_r_t.iter().any(|t| t.as_slice() == r) {
+                                    let mut r_arr = [0u8; 32];
+                                    r_arr.copy_from_slice(r);
+                                    let k_arr = batch.ks[i];
+                                    let persisted = rw_gpu.persist(&label_gpu, &k_arr, &r_arr);
+                                    let _ = match_tx.send(GpuResult {
+                                        k: k_arr,
+                                        r: r_arr,
+                                        persisted,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    processed += count as u64;
+                }
+
+                if unrecoverable {
+                    open.insert(batch.block_start, true);
+                    break;
+                }
+
+                if batch.is_last {
+                    open.remove(&batch.block_start);
+                    let st = if gpu_failed {
+                        BlockStatus::GpuFailed
+                    } else if batch.abandoned {
+                        BlockStatus::Abandoned
+                    } else {
+                        BlockStatus::Ok
+                    };
+                    let _ = block_tx.send((batch.block_start, st));
+                } else {
+                    open.insert(batch.block_start, gpu_failed);
+                }
+            }
+
+            for (block, gpu_failed) in open.drain() {
+                let st = if gpu_failed {
+                    BlockStatus::GpuFailed
+                } else {
+                    BlockStatus::Abandoned
+                };
+                let _ = block_tx.send((block, st));
+            }
+            GpuWorkerOut {
+                processed,
+                unrecoverable,
+            }
+        });
+
+        let progress = Arc::new(AtomicU64::new(0));
+        let last_log = Arc::new(AtomicU64::new(0));
+        let blocks_done = Arc::new(AtomicU64::new(resumed_arc.total()));
+        let progress_start = start;
+        let total_base = shared_cp.snapshot().total_computed;
+
+        let batch_tx_ref = &batch_tx;
+        let progress_ref = &progress;
+        let last_log_ref = &last_log;
+        let blocks_done_ref = &blocks_done;
+        let resumed_ref = Arc::clone(&resumed_arc);
+        let cp_for_stop = Arc::clone(&shared_cp);
+        let mem_ref = Arc::clone(&mem);
+
+        let cp_apply = Arc::clone(&shared_cp);
+        let label_apply = label.clone();
+        let blocks_done_apply = Arc::clone(&blocks_done);
+        let apply_handle = std::thread::spawn(move || -> (u64, u64, u64) {
+            let mut ok_count = 0u64;
+            let mut gpu_fail = 0u64;
+            let mut abandoned = 0u64;
+            for (block_start, status) in block_rx {
+                match status {
+                    BlockStatus::Ok => {
+                        record_blocks_done(&cp_apply, &label_apply, &[block_start]);
+                        ok_count += 1;
+                        blocks_done_apply.fetch_add(1, Ordering::Relaxed);
+                    }
+                    BlockStatus::GpuFailed => gpu_fail += 1,
+                    BlockStatus::Abandoned => abandoned += 1,
+                }
+            }
+            (ok_count, gpu_fail, abandoned)
+        });
+
+        let total_count: u64 = blocks
+            .par_iter()
+            .map(|b: &Block| -> u64 {
+                if cp_for_stop.should_stop() || mem_ref.is_over() {
+                    return 0;
+                }
+                if resumed_ref.contains(b.start) {
+                    return 0;
+                }
+
+                let mut local: u64 = 0;
+                let mut unflushed: u64 = 0;
+                let mut scalars: Vec<u8> = Vec::with_capacity(BATCH_SIZE * 32);
+                let mut ks: Vec<[u8; 32]> = Vec::with_capacity(BATCH_SIZE);
+
+                let seeds_in_block = b.end - b.start;
+                let Some(total_k_in_block) = seeds_in_block.checked_mul(seed_to_k_factor) else {
+                    eprintln!("ERROR: k count overflow for block {}", b.start);
+                    return 0;
+                };
+                let mut sent_k: u64 = 0;
+                let mut abandoned = false;
+
+                // Every timestamp in the block is a seed base. `total_k_in_block`
+                // counts exactly these iterations.
+                'outer: for ts in b.start..b.end {
+                    for seed_temp in 0..1000u64 {
+                        let seed = ts.wrapping_mul(1000).wrapping_add(seed_temp);
+                        let base_pool = kgen::build_pool_lcg(seed);
+                        for t1_off in t1_start..t1_end {
+                            let t1 = ts.wrapping_add(t1_off);
+                            for t2_off in t2_start..t2_end {
+                                if local % (BATCH_SIZE as u64 * 10) == 0
+                                    && (mem_ref.is_over() || cp_for_stop.should_stop())
+                                {
+                                    abandoned = true;
+                                    break 'outer;
+                                }
+                                let t2 = t1.wrapping_add(t2_off);
+                                let k = kgen::k_from_with_pool(base_pool, t1, t2);
+                                scalars.extend_from_slice(&k);
+                                ks.push(k);
+                                local += 1;
+                                unflushed += 1;
+                                if ks.len() >= BATCH_SIZE {
+                                    sent_k += ks.len() as u64;
+                                    let is_last = sent_k == total_k_in_block;
+                                    let batch = GpuBatch {
+                                        block_start: b.start,
+                                        is_last,
+                                        abandoned: false,
+                                        scalars: std::mem::take(&mut scalars),
+                                        ks: std::mem::take(&mut ks),
+                                    };
+                                    scalars = Vec::with_capacity(BATCH_SIZE * 32);
+                                    ks = Vec::with_capacity(BATCH_SIZE);
+                                    flush_progress(
+                                        unflushed,
+                                        progress_ref,
+                                        last_log_ref,
+                                        progress_start,
+                                        total_base,
+                                        blocks_done_ref.load(Ordering::Relaxed),
+                                        blocks_total,
+                                    );
+                                    unflushed = 0;
+                                    if batch_tx_ref.send(batch).is_err() {
+                                        return local;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if abandoned {
+                    if sent_k > 0 || !ks.is_empty() {
+                        let batch = GpuBatch {
+                            block_start: b.start,
+                            is_last: true,
+                            abandoned: true,
+                            scalars: std::mem::take(&mut scalars),
+                            ks: std::mem::take(&mut ks),
+                        };
+                        let _ = batch_tx_ref.send(batch);
+                    }
+                    flush_progress(
+                        unflushed,
+                        progress_ref,
+                        last_log_ref,
+                        progress_start,
+                        total_base,
+                        blocks_done_ref.load(Ordering::Relaxed),
+                        blocks_total,
+                    );
+                    return local;
+                }
+
+                if !ks.is_empty() || sent_k != total_k_in_block {
+                    if !ks.is_empty() {
+                        sent_k += ks.len() as u64;
+                    }
+                    let complete = sent_k == total_k_in_block;
+                    if !complete {
+                        eprintln!(
+                            "ERROR: block {} produced {} k, expected {}",
+                            b.start, sent_k, total_k_in_block
+                        );
+                    }
+                    let batch = GpuBatch {
+                        block_start: b.start,
+                        is_last: true,
+                        abandoned: !complete,
+                        scalars: std::mem::take(&mut scalars),
+                        ks: std::mem::take(&mut ks),
+                    };
+                    if batch_tx_ref.send(batch).is_err() {
+                        flush_progress(
+                            unflushed,
+                            progress_ref,
+                            last_log_ref,
+                            progress_start,
+                            total_base,
+                            blocks_done_ref.load(Ordering::Relaxed),
+                            blocks_total,
+                        );
+                        return local;
+                    }
+                }
+                flush_progress(
+                    unflushed,
+                    progress_ref,
+                    last_log_ref,
+                    progress_start,
+                    total_base,
+                    blocks_done_ref.load(Ordering::Relaxed),
+                    blocks_total,
+                );
+                local
+            })
+            .sum();
+
+        drop(batch_tx);
+
+        let gpu_out = match gpu_handle.join() {
+            Ok(p) => p,
+            Err(_) => {
+                let _ = apply_handle.join();
+                eprintln!("ERROR: GPU worker panicked — flushing checkpoint and exiting");
+                shared_cp.mark_dirty();
+                shared_cp.flush_if_dirty();
+                std::process::exit(1);
+            }
+        };
+        let (ok_blocks, gpu_fail_blocks, abandoned_blocks) = match apply_handle.join() {
+            Ok(v) => v,
+            Err(_) => {
+                eprintln!("ERROR: checkpoint thread panicked — flushing and exiting");
+                shared_cp.mark_dirty();
+                shared_cp.flush_if_dirty();
+                std::process::exit(1);
+            }
+        };
+
+        let mut found = 0usize;
+        for res in match_rx.iter() {
+            found += 1;
+            println!(
+                "  MATCH found: k={} r={} (persisted={})",
+                hex::encode(res.k),
+                hex::encode(res.r),
+                res.persisted
+            );
+            if !res.persisted {
+                if result_writer.persist(&label, &res.k, &res.r) {
+                    println!("    recovered on retry");
+                } else {
+                    eprintln!(
+                        "ERROR: unrecoverable match loss (k={})",
+                        hex::encode(res.k)
+                    );
+                }
+            }
+        }
+        if found == 0 {
+            println!("  no match found");
+        }
+
+        let elapsed = start.elapsed();
+        let secs = elapsed.as_secs_f64();
+        println!(
+            "  cpu={} gpu={} ok_blocks={} gpu_failed={} abandoned={}",
+            total_count, gpu_out.processed, ok_blocks, gpu_fail_blocks, abandoned_blocks
+        );
+        println!(
+            "  elapsed {:?} | {:.0}/s",
+            elapsed,
+            if secs > 0.0 {
+                gpu_out.processed as f64 / secs
+            } else {
+                0.0
+            }
+        );
+
+        if gpu_out.unrecoverable || gpu_fail_blocks > 0 {
+            eprintln!(
+                "ERROR: '{}' had {} GPU-failed block(s) — NOT marking completed",
+                label, gpu_fail_blocks
+            );
+            shared_cp.mark_dirty();
+            shared_cp.flush_if_dirty();
+            std::process::exit(1);
+        }
+
+        let done_now = shared_cp
+            .snapshot()
+            .current
+            .as_ref()
+            .filter(|p| p.label == label)
+            .map(|p| p.completed.total())
+            .unwrap_or(0);
+
+        if abandoned_blocks == 0 && done_now == blocks_total {
+            // Previous runs never added this target's k count; add it once, in full.
+            let new_k = range_len.saturating_mul(seed_to_k_factor);
+            let ok = mark_target_completed_if_complete(&shared_cp, &label, new_k, blocks_total);
+            if !ok || !shared_cp.flush_if_dirty() {
+                eprintln!("ERROR: failed to persist completion of '{}'", label);
+                shared_cp.mark_dirty();
+                shared_cp.flush_if_dirty();
+                std::process::exit(1);
+            }
+            println!("  target '{}' completed\n", label);
+            if mem.is_over() {
+                eprintln!("WARNING: memory over limit — graceful restart");
+                std::process::exit(75);
+            }
+            if shared_cp.should_stop() {
+                stopped_early = true;
+                break;
+            }
+        } else if mem.is_over() || shared_cp.should_stop() {
+            eprintln!(
+                "INFO: '{}' paused at {}/{} block(s) — resume will continue",
+                label, done_now, blocks_total
+            );
+            shared_cp.mark_dirty();
+            shared_cp.flush_if_dirty();
+            if mem.is_over() {
+                eprintln!("WARNING: memory over limit — graceful restart");
+                std::process::exit(75);
+            }
+            stopped_early = true;
+            break;
+        } else {
+            eprintln!(
+                "ERROR: '{}' incomplete ({}/{} blocks, abandoned={}) — exiting for restart",
+                label, done_now, blocks_total, abandoned_blocks
+            );
+            shared_cp.mark_dirty();
+            shared_cp.flush_if_dirty();
+            std::process::exit(1);
+        }
+    }
+
+    shared_cp.request_stop();
+    let _ = flusher.join();
+    mem.stop();
+    let _ = mem_handle.join();
+
+    if stopped_early {
+        println!(
+            "INFO: stopped early. total_computed={}",
+            shared_cp.snapshot().total_computed
+        );
+    } else {
+        println!(
+            "INFO: all targets processed. total_computed={}",
+            shared_cp.snapshot().total_computed
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn k_count_matches_seed_factor() {
+        let t1_start = 10u64;
+        let t1_end = 110u64;
+        let (t2_start, t2_end) = (20u64, 100u64);
+        let factor = 1000 * (t1_end - t1_start) * (t2_end - t2_start);
+        let (start, end) = (1_000u64, 1_003u64);
+        let mut n = 0u64;
+        for _ts in start..end {
+            for _seed_temp in 0..1000u64 {
+                for _t1 in t1_start..t1_end {
+                    for _t2 in t2_start..t2_end {
+                        n += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(n, (end - start) * factor);
+    }
+}
