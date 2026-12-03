@@ -36,6 +36,28 @@ impl GpuCtx {
         })
     }
 
+    /// Second context on the same device. Independent calls can overlap a copy
+    /// on one context with a multiply on the other.
+    pub fn another(&self) -> Result<Self, String> {
+        unsafe {
+            let mut ctx: *mut ufsecp_gpu_ctx = std::ptr::null_mut();
+            let ret = ufsecp_gpu_ctx_create(&mut ctx, self.backend_id, self.device_index);
+            if ret == 0 && !ctx.is_null() {
+                println!(
+                    "INFO: second GPU context on backend {} device {}",
+                    self.backend_id, self.device_index
+                );
+                return Ok(GpuCtx {
+                    inner: Mutex::new(ctx),
+                    backend_id: self.backend_id,
+                    device_index: self.device_index,
+                    consecutive_failures: AtomicU64::new(0),
+                });
+            }
+            Err(format!("second GPU context failed (ret={ret})"))
+        }
+    }
+
     /// Returns 0 on success, non-zero error code from the FFI otherwise.
     pub fn mul_batch(&self, scalars: *const u8, count: usize, out: *mut u8) -> i32 {
         let g = self.inner.lock().unwrap();

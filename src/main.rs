@@ -71,6 +71,12 @@ struct GpuResult {
     persisted: bool,
 }
 
+struct ScanJob {
+    out: Vec<u8>,
+    count: usize,
+    ks: Vec<[u8; 32]>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BlockStatus {
     Ok,
@@ -177,6 +183,158 @@ fn logical_cpus() -> usize {
     std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
 }
 
+fn spawn_gpu_lane(
+    gpu: Arc<GpuCtx>,
+    batch_rx: mpsc::Receiver<GpuBatch>,
+    block_tx: mpsc::SyncSender<(u64, BlockStatus)>,
+    match_tx: mpsc::Sender<GpuResult>,
+    target_r: Vec<[u8; 32]>,
+    label: Arc<String>,
+    rw: Arc<ResultWriter>,
+) -> std::thread::JoinHandle<GpuWorkerOut> {
+    std::thread::spawn(move || {
+        let (job_tx, job_rx) = mpsc::sync_channel::<ScanJob>(1);
+        let (buf_tx, buf_rx) = mpsc::sync_channel::<Vec<u8>>(1);
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(2);
+        let _ = buf_tx.send(vec![0u8; BATCH_SIZE * 33]);
+        let scan_tx = match_tx.clone();
+        let scanner = std::thread::spawn(move || {
+            while let Ok(job) = job_rx.recv() {
+                for i in 0..job.count {
+                    let start = i * 33 + 1;
+                    let r = &job.out[start..start + 32];
+                    if target_r.iter().any(|t| t.as_slice() == r) {
+                        let mut r_arr = [0u8; 32];
+                        r_arr.copy_from_slice(r);
+                        let k_arr = job.ks[i];
+                        let persisted = rw.persist(&label, &k_arr, &r_arr);
+                        let _ = scan_tx.send(GpuResult {
+                            k: k_arr,
+                            r: r_arr,
+                            persisted,
+                        });
+                    }
+                }
+                let _ = buf_tx.send(job.out);
+                let _ = done_tx.send(());
+            }
+        });
+
+        let mut out_buf = vec![0u8; BATCH_SIZE * 33];
+        let mut processed: u64 = 0;
+        let mut submitted: u64 = 0;
+        let mut finished: u64 = 0;
+        let mut open: HashMap<u64, bool> = HashMap::new();
+        let mut unrecoverable = false;
+
+        loop {
+            let mut batch = match batch_rx.recv() {
+                Ok(b) => b,
+                Err(_) => break,
+            };
+            let block_start = batch.block_start;
+            let is_last = batch.is_last;
+            let abandoned = batch.abandoned;
+            let mut gpu_failed = open.get(&block_start).copied().unwrap_or(false);
+            let count = batch.ks.len();
+            if count > 0 {
+                let scalars_ok = count.checked_mul(32) == Some(batch.scalars.len());
+                let out_bytes = count.checked_mul(33);
+                if !scalars_ok || out_bytes.is_none() {
+                    eprintln!(
+                        "WARNING: malformed GPU batch on block {block_start} (count={count})"
+                    );
+                    gpu_failed = true;
+                } else {
+                    let need = out_bytes.unwrap();
+                    if out_buf.len() < need {
+                        out_buf.resize(need, 0);
+                    }
+                    let mut ret = gpu.mul_batch(batch.scalars.as_ptr(), count, out_buf.as_mut_ptr());
+                    if ret != 0 {
+                        eprintln!(
+                            "WARNING: GPU batch failed (ret={ret}) on block {block_start} — retrying"
+                        );
+                        ret = gpu.mul_batch(batch.scalars.as_ptr(), count, out_buf.as_mut_ptr());
+                    }
+                    if ret != 0 {
+                        eprintln!(
+                            "WARNING: GPU batch failed (ret={ret}) on block {block_start}"
+                        );
+                        gpu_failed = true;
+                        if !gpu.maybe_recover() {
+                            unrecoverable = true;
+                        }
+                    } else {
+                        gpu.report_success();
+                        let filled = std::mem::take(&mut out_buf);
+                        if job_tx
+                            .send(ScanJob {
+                                out: filled,
+                                count,
+                                ks: std::mem::take(&mut batch.ks),
+                            })
+                            .is_err()
+                        {
+                            unrecoverable = true;
+                        } else {
+                            submitted += 1;
+                            match buf_rx.recv() {
+                                Ok(buf) => out_buf = buf,
+                                Err(_) => unrecoverable = true,
+                            }
+                        }
+                    }
+                }
+                processed += count as u64;
+            }
+
+            if is_last && !unrecoverable {
+                // The block is recorded only after this batch's matches are on disk.
+                while finished < submitted {
+                    if done_rx.recv().is_err() {
+                        unrecoverable = true;
+                        break;
+                    }
+                    finished += 1;
+                }
+            }
+            if unrecoverable {
+                open.insert(block_start, true);
+                break;
+            }
+            if is_last {
+                open.remove(&block_start);
+                let st = if gpu_failed {
+                    BlockStatus::GpuFailed
+                } else if abandoned {
+                    BlockStatus::Abandoned
+                } else {
+                    BlockStatus::Ok
+                };
+                let _ = block_tx.send((block_start, st));
+            } else {
+                open.insert(block_start, gpu_failed);
+            }
+        }
+
+        drop(job_tx);
+        let _ = scanner.join();
+        for (block, gpu_failed) in open.drain() {
+            let st = if gpu_failed {
+                BlockStatus::GpuFailed
+            } else {
+                BlockStatus::Abandoned
+            };
+            let _ = block_tx.send((block, st));
+        }
+        GpuWorkerOut {
+            processed,
+            unrecoverable,
+        }
+    })
+}
+
 fn main() {
     let _lock = match InstanceLock::acquire() {
         Ok(l) => l,
@@ -200,6 +358,14 @@ fn main() {
         return;
     }
     println!("INFO: GPU self-test PASSED\n");
+
+    let gpu2 = match gpu.another() {
+        Ok(g) => Some(Arc::new(g)),
+        Err(e) => {
+            eprintln!("WARNING: second GPU context unavailable ({e}) — one lane");
+            None
+        }
+    };
 
     let targets = load_targets("tar_addresses.json");
     let thread_count = init_worker_threads();
@@ -290,116 +456,52 @@ fn main() {
         let (match_tx, match_rx) = mpsc::channel::<GpuResult>();
         let (block_tx, block_rx) = mpsc::sync_channel::<(u64, BlockStatus)>(4096);
 
-        let gpu_t = Arc::clone(&gpu);
-        let target_r_t = target_r.clone();
-        let label_gpu = Arc::clone(&label_arc);
-        let rw_gpu = Arc::clone(&result_writer);
-        let gpu_handle = std::thread::spawn(move || -> GpuWorkerOut {
-            let mut out_buf = vec![0u8; BATCH_SIZE * 33];
-            let mut processed: u64 = 0;
-            // Several CPU workers submit batches at once, so blocks are interleaved.
-            // Failure is remembered per block and reported only when that block ends.
-            let mut open: HashMap<u64, bool> = HashMap::new();
-            let mut unrecoverable = false;
-
-            loop {
-                let batch = match batch_rx.recv() {
-                    Ok(b) => b,
-                    Err(_) => break,
+        let mut lanes: Vec<Arc<GpuCtx>> = vec![Arc::clone(&gpu)];
+        if let Some(g) = &gpu2 {
+            lanes.push(Arc::clone(g));
+        }
+        let nlanes = lanes.len();
+        let mut lane_tx = Vec::with_capacity(nlanes);
+        let mut lane_rx = Vec::with_capacity(nlanes);
+        for _ in 0..nlanes {
+            let (tx, rx) = mpsc::sync_channel::<GpuBatch>(2);
+            lane_tx.push(tx);
+            lane_rx.push(rx);
+        }
+        let router = std::thread::spawn(move || {
+            let mut assign: HashMap<u64, usize> = HashMap::new();
+            let mut next_lane = 0usize;
+            while let Ok(batch) = batch_rx.recv() {
+                let lane = if let Some(&lane) = assign.get(&batch.block_start) {
+                    lane
+                } else {
+                    let lane = next_lane % nlanes;
+                    next_lane = next_lane.wrapping_add(1);
+                    assign.insert(batch.block_start, lane);
+                    lane
                 };
-
-                let mut gpu_failed = open.get(&batch.block_start).copied().unwrap_or(false);
-                let count = batch.ks.len();
-                if count > 0 {
-                    let scalars_ok = count.checked_mul(32) == Some(batch.scalars.len());
-                    let out_bytes = count.checked_mul(33);
-                    if !scalars_ok || out_bytes.is_none() {
-                        eprintln!(
-                            "WARNING: malformed GPU batch on block {} (count={})",
-                            batch.block_start, count
-                        );
-                        gpu_failed = true;
-                    } else {
-                        let need = out_bytes.unwrap();
-                        if out_buf.len() < need {
-                            out_buf.resize(need, 0);
-                        }
-                        let mut ret =
-                            gpu_t.mul_batch(batch.scalars.as_ptr(), count, out_buf.as_mut_ptr());
-                        if ret != 0 {
-                            eprintln!(
-                                "WARNING: GPU batch failed (ret={}) on block {} — retrying",
-                                ret, batch.block_start
-                            );
-                            ret = gpu_t.mul_batch(
-                                batch.scalars.as_ptr(),
-                                count,
-                                out_buf.as_mut_ptr(),
-                            );
-                        }
-                        if ret != 0 {
-                            eprintln!(
-                                "WARNING: GPU batch failed (ret={}) on block {}",
-                                ret, batch.block_start
-                            );
-                            gpu_failed = true;
-                            if !gpu_t.maybe_recover() {
-                                unrecoverable = true;
-                            }
-                        } else {
-                            gpu_t.report_success();
-                            for i in 0..count {
-                                let r = &out_buf[i * 33 + 1..i * 33 + 33];
-                                if target_r_t.iter().any(|t| t.as_slice() == r) {
-                                    let mut r_arr = [0u8; 32];
-                                    r_arr.copy_from_slice(r);
-                                    let k_arr = batch.ks[i];
-                                    let persisted = rw_gpu.persist(&label_gpu, &k_arr, &r_arr);
-                                    let _ = match_tx.send(GpuResult {
-                                        k: k_arr,
-                                        r: r_arr,
-                                        persisted,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                    processed += count as u64;
+                if batch.is_last {
+                    assign.remove(&batch.block_start);
                 }
-
-                if unrecoverable {
-                    open.insert(batch.block_start, true);
+                if lane_tx[lane].send(batch).is_err() {
                     break;
                 }
-
-                if batch.is_last {
-                    open.remove(&batch.block_start);
-                    let st = if gpu_failed {
-                        BlockStatus::GpuFailed
-                    } else if batch.abandoned {
-                        BlockStatus::Abandoned
-                    } else {
-                        BlockStatus::Ok
-                    };
-                    let _ = block_tx.send((batch.block_start, st));
-                } else {
-                    open.insert(batch.block_start, gpu_failed);
-                }
-            }
-
-            for (block, gpu_failed) in open.drain() {
-                let st = if gpu_failed {
-                    BlockStatus::GpuFailed
-                } else {
-                    BlockStatus::Abandoned
-                };
-                let _ = block_tx.send((block, st));
-            }
-            GpuWorkerOut {
-                processed,
-                unrecoverable,
             }
         });
+        let mut gpu_handles = Vec::with_capacity(nlanes);
+        for (lane_gpu, rx) in lanes.into_iter().zip(lane_rx) {
+            gpu_handles.push(spawn_gpu_lane(
+                lane_gpu,
+                rx,
+                block_tx.clone(),
+                match_tx.clone(),
+                target_r.clone(),
+                Arc::clone(&label_arc),
+                Arc::clone(&result_writer),
+            ));
+        }
+        drop(block_tx);
+        drop(match_tx);
 
         let progress = Arc::new(AtomicU64::new(0));
         let last_log = Arc::new(AtomicU64::new(0));
@@ -608,16 +710,27 @@ fn main() {
 
         drop(batch_tx);
 
-        let gpu_out = match gpu_handle.join() {
-            Ok(p) => p,
-            Err(_) => {
-                let _ = apply_handle.join();
-                eprintln!("ERROR: GPU worker panicked — flushing checkpoint and exiting");
-                shared_cp.mark_dirty();
-                shared_cp.flush_if_dirty();
-                std::process::exit(1);
-            }
+        let mut gpu_out = GpuWorkerOut {
+            processed: 0,
+            unrecoverable: false,
         };
+        for handle in gpu_handles {
+            match handle.join() {
+                Ok(part) => {
+                    gpu_out.processed += part.processed;
+                    gpu_out.unrecoverable |= part.unrecoverable;
+                }
+                Err(_) => {
+                    let _ = router.join();
+                    let _ = apply_handle.join();
+                    eprintln!("ERROR: GPU worker panicked — flushing checkpoint and exiting");
+                    shared_cp.mark_dirty();
+                    shared_cp.flush_if_dirty();
+                    std::process::exit(1);
+                }
+            }
+        }
+        let _ = router.join();
         let (ok_blocks, gpu_fail_blocks, abandoned_blocks) = match apply_handle.join() {
             Ok(v) => v,
             Err(_) => {
