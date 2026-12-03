@@ -867,6 +867,19 @@ fn main() {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn target_integer_keeps_all_digits() {
+        let raw = "73367080099344083293992746835864818055288105393289750662136480888952169315241";
+        let v: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let s = match v {
+            serde_json::Value::Number(n) => n.to_string(),
+            _ => panic!("expected number"),
+        };
+        assert_eq!(s, raw);
+        let bytes = crate::kgen::decimal_to_bytes32(&s);
+        assert_ne!(bytes, [0u8; 32]);
+    }
+
+    #[test]
     fn k_count_matches_seed_factor() {
         let t1_start = 10u64;
         let t1_end = 110u64;

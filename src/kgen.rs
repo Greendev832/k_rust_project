@@ -289,6 +289,9 @@ pub fn k_from_with_pool2(pool: &[u8; 256], t1: u64, t2: [u64; 2]) -> [[u8; 32]; 
 
 pub fn decimal_to_bytes32(s: &str) -> [u8; 32] {
     let s = s.trim();
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        panic!("target is not a decimal integer: {s}");
+    }
     let mut r = [0u8; 32];
     let mut digits: Vec<u8> = s.bytes().map(|b| b - b'0').collect();
     for pos in (0..32).rev() {
