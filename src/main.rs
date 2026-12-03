@@ -195,7 +195,7 @@ fn spawn_gpu_lane(
     std::thread::spawn(move || {
         let (job_tx, job_rx) = mpsc::sync_channel::<ScanJob>(1);
         let (buf_tx, buf_rx) = mpsc::sync_channel::<Vec<u8>>(1);
-        let (done_tx, done_rx) = mpsc::sync_channel::<()>(2);
+        let (done_tx, done_rx) = mpsc::channel::<()>();
         let _ = buf_tx.send(vec![0u8; BATCH_SIZE * 33]);
         let scan_tx = match_tx.clone();
         let scanner = std::thread::spawn(move || {
@@ -232,6 +232,9 @@ fn spawn_gpu_lane(
                 Ok(b) => b,
                 Err(_) => break,
             };
+            while done_rx.try_recv().is_ok() {
+                finished += 1;
+            }
             let block_start = batch.block_start;
             let is_last = batch.is_last;
             let abandoned = batch.abandoned;
