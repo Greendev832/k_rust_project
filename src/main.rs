@@ -13,7 +13,7 @@ use serde::Deserialize;
 use k_rust_project::signal;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Instant;
 
 const LOG_INTERVAL_SECS: u64 = 60;
@@ -206,6 +206,19 @@ fn for_each_x_hit(out: &[u8], count: usize, buckets: &[Vec<[u8; 32]>; 256], mut 
     }
 }
 
+fn take_recycled<T>(rx: &Mutex<mpsc::Receiver<Vec<T>>>, cap: usize) -> Vec<T> {
+    if let Ok(guard) = rx.lock() {
+        if let Ok(mut v) = guard.try_recv() {
+            v.clear();
+            if v.capacity() < cap {
+                v.reserve(cap);
+            }
+            return v;
+        }
+    }
+    Vec::with_capacity(cap)
+}
+
 fn spawn_gpu_lane(
     gpu: Arc<GpuCtx>,
     batch_rx: mpsc::Receiver<GpuBatch>,
@@ -214,22 +227,25 @@ fn spawn_gpu_lane(
     target_r: Vec<[u8; 32]>,
     label: Arc<String>,
     rw: Arc<ResultWriter>,
+    scalar_tx: mpsc::SyncSender<Vec<u8>>,
+    ks_tx: mpsc::SyncSender<Vec<[u8; 32]>>,
 ) -> std::thread::JoinHandle<GpuWorkerOut> {
     std::thread::spawn(move || {
-        // Two spare pubkey buffers. The next multiply starts while the
-        // previous batch is still being compared, and the compare only
-        // looks at x-coordinates whose first byte is one of the targets.
-        let (job_tx, job_rx) = mpsc::sync_channel::<ScanJob>(2);
-        let (buf_tx, buf_rx) = mpsc::channel::<Vec<u8>>();
+        // One spare pubkey buffer: the next multiply runs while this batch is compared.
+        // The compare is a first-byte filter plus a full 32-byte check on the few that pass.
+        let (job_tx, job_rx) = mpsc::sync_channel::<ScanJob>(1);
+        let (buf_tx, buf_rx) = mpsc::sync_channel::<Vec<u8>>(1);
         let (done_tx, done_rx) = mpsc::channel::<()>();
         let _ = buf_tx.send(vec![0u8; BATCH_SIZE * 33]);
-        let _ = buf_tx.send(vec![0u8; BATCH_SIZE * 33]);
         let scan_tx = match_tx.clone();
+        let ks_back = ks_tx.clone();
         let scanner = std::thread::spawn(move || {
             let buckets = x_buckets(&target_r);
             while let Ok(job) = job_rx.recv() {
-                for_each_x_hit(&job.out, job.count, &buckets, |i, r_arr| {
-                    let k_arr = job.ks[i];
+                let ks = job.ks;
+                let count = job.count;
+                for_each_x_hit(&job.out, count, &buckets, |i, r_arr| {
+                    let k_arr = ks[i];
                     let persisted = rw.persist(&label, &k_arr, &r_arr);
                     let _ = scan_tx.send(GpuResult {
                         k: k_arr,
@@ -237,6 +253,7 @@ fn spawn_gpu_lane(
                         persisted,
                     });
                 });
+                let _ = ks_back.try_send(ks);
                 let _ = buf_tx.send(job.out);
                 let _ = done_tx.send(());
             }
@@ -312,6 +329,12 @@ fn spawn_gpu_lane(
                     }
                 }
                 processed += count as u64;
+            }
+            if batch.scalars.capacity() > 0 {
+                let _ = scalar_tx.try_send(std::mem::take(&mut batch.scalars));
+            }
+            if batch.ks.capacity() > 0 {
+                let _ = ks_tx.try_send(std::mem::take(&mut batch.ks));
             }
 
             if is_last && !unrecoverable {
@@ -518,6 +541,12 @@ fn main() {
                 }
             }
         });
+        // Reuse the 64MB scalar and key buffers. A fresh allocation faults
+        // 128MB per batch and leaves a lane with nothing to multiply.
+        let (scalar_tx, scalar_rx) = mpsc::sync_channel::<Vec<u8>>(16);
+        let (ks_tx, ks_rx) = mpsc::sync_channel::<Vec<[u8; 32]>>(16);
+        let scalar_rx = Arc::new(Mutex::new(scalar_rx));
+        let ks_rx = Arc::new(Mutex::new(ks_rx));
         let mut gpu_handles = Vec::with_capacity(nlanes);
         for (lane_gpu, rx) in lanes.into_iter().zip(lane_rx) {
             gpu_handles.push(spawn_gpu_lane(
@@ -528,6 +557,8 @@ fn main() {
                 target_r.clone(),
                 Arc::clone(&label_arc),
                 Arc::clone(&result_writer),
+                scalar_tx.clone(),
+                ks_tx.clone(),
             ));
         }
         drop(block_tx);
@@ -580,8 +611,8 @@ fn main() {
 
                 let mut local: u64 = 0;
                 let mut unflushed: u64 = 0;
-                let mut scalars: Vec<u8> = Vec::with_capacity(BATCH_SIZE * 32);
-                let mut ks: Vec<[u8; 32]> = Vec::with_capacity(BATCH_SIZE);
+                let mut scalars: Vec<u8> = take_recycled(&scalar_rx, BATCH_SIZE * 32);
+                let mut ks: Vec<[u8; 32]> = take_recycled(&ks_rx, BATCH_SIZE);
 
                 let seeds_in_block = b.end - b.start;
                 let Some(total_k_in_block) = seeds_in_block.checked_mul(seed_to_k_factor) else {
@@ -622,8 +653,8 @@ fn main() {
                                             scalars: std::mem::take(&mut scalars),
                                             ks: std::mem::take(&mut ks),
                                         };
-                                        scalars = Vec::with_capacity(BATCH_SIZE * 32);
-                                        ks = Vec::with_capacity(BATCH_SIZE);
+                                        scalars = take_recycled(&scalar_rx, BATCH_SIZE * 32);
+                                        ks = take_recycled(&ks_rx, BATCH_SIZE);
                                         flush_progress(
                                             unflushed,
                                             progress_ref,
