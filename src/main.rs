@@ -18,6 +18,7 @@ use std::time::Instant;
 
 const LOG_INTERVAL_SECS: u64 = 60;
 const BATCH_SIZE: usize = 300000;
+const _: () = assert!(BATCH_SIZE % 4 == 0);
 const MEM_LIMIT_MB: u64 = 8 * 1024;
 
 #[derive(Debug, Deserialize)]
@@ -421,42 +422,72 @@ fn main() {
                         let base_pool = kgen::build_pool_lcg(seed);
                         for t1_off in t1_start..t1_end {
                             let t1 = ts.wrapping_add(t1_off);
-                            for t2_off in t2_start..t2_end {
+                            let mut t2_off = t2_start;
+                            while t2_off < t2_end {
                                 if local % (BATCH_SIZE as u64 * 10) == 0
                                     && (mem_ref.is_over() || cp_for_stop.should_stop())
                                 {
                                     abandoned = true;
                                     break 'outer;
                                 }
-                                let t2 = t1.wrapping_add(t2_off);
-                                let k = kgen::k_from_with_pool(base_pool, t1, t2);
-                                scalars.extend_from_slice(&k);
-                                ks.push(k);
-                                local += 1;
-                                unflushed += 1;
-                                if ks.len() >= BATCH_SIZE {
-                                    sent_k += ks.len() as u64;
-                                    let is_last = sent_k == total_k_in_block;
-                                    let batch = GpuBatch {
-                                        block_start: b.start,
-                                        is_last,
-                                        abandoned: false,
-                                        scalars: std::mem::take(&mut scalars),
-                                        ks: std::mem::take(&mut ks),
-                                    };
-                                    scalars = Vec::with_capacity(BATCH_SIZE * 32);
-                                    ks = Vec::with_capacity(BATCH_SIZE);
-                                    flush_progress(
-                                        unflushed,
-                                        progress_ref,
-                                        last_log_ref,
-                                        progress_start,
-                                        total_base,
-                                        blocks_done_ref.load(Ordering::Relaxed),
-                                        blocks_total,
+                                let mut emit = |k: [u8; 32]| -> bool {
+                                    scalars.extend_from_slice(&k);
+                                    ks.push(k);
+                                    local += 1;
+                                    unflushed += 1;
+                                    if ks.len() >= BATCH_SIZE {
+                                        sent_k += ks.len() as u64;
+                                        let is_last = sent_k == total_k_in_block;
+                                        let batch = GpuBatch {
+                                            block_start: b.start,
+                                            is_last,
+                                            abandoned: false,
+                                            scalars: std::mem::take(&mut scalars),
+                                            ks: std::mem::take(&mut ks),
+                                        };
+                                        scalars = Vec::with_capacity(BATCH_SIZE * 32);
+                                        ks = Vec::with_capacity(BATCH_SIZE);
+                                        flush_progress(
+                                            unflushed,
+                                            progress_ref,
+                                            last_log_ref,
+                                            progress_start,
+                                            total_base,
+                                            blocks_done_ref.load(Ordering::Relaxed),
+                                            blocks_total,
+                                        );
+                                        unflushed = 0;
+                                        if batch_tx_ref.send(batch).is_err() {
+                                            return false;
+                                        }
+                                    }
+                                    true
+                                };
+                                if t2_end - t2_off >= 4 {
+                                    let produced = kgen::k_from_with_pool4(
+                                        &base_pool,
+                                        t1,
+                                        [
+                                            t1.wrapping_add(t2_off),
+                                            t1.wrapping_add(t2_off + 1),
+                                            t1.wrapping_add(t2_off + 2),
+                                            t1.wrapping_add(t2_off + 3),
+                                        ],
                                     );
-                                    unflushed = 0;
-                                    if batch_tx_ref.send(batch).is_err() {
+                                    t2_off += 4;
+                                    for k in produced {
+                                        if !emit(k) {
+                                            return local;
+                                        }
+                                    }
+                                } else {
+                                    let k = kgen::k_from_with_pool(
+                                        base_pool,
+                                        t1,
+                                        t1.wrapping_add(t2_off),
+                                    );
+                                    t2_off += 1;
+                                    if !emit(k) {
                                         return local;
                                     }
                                 }

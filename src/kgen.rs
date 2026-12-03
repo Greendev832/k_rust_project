@@ -45,6 +45,49 @@ fn xor_seed_int(pool: &mut [u8; 256], x: u64, at: usize) {
     pool[at + 3] ^= ((xi >> 24) & 0xFF) as u8;
 }
 
+const fn identity_s() -> [u8; 256] {
+    let mut s = [0u8; 256];
+    let mut i = 0;
+    while i < 256 {
+        s[i] = i as u8;
+        i += 1;
+    }
+    s
+}
+
+const IDENTITY_S: [u8; 256] = identity_s();
+
+macro_rules! ksa_step {
+    ($s:expr, $j:expr, $i:expr, $kb:expr) => {{
+        let i = $i;
+        let jn = $j.wrapping_add(unsafe { *$s.get_unchecked(i) }).wrapping_add($kb);
+        $j = jn;
+        let j = jn as usize;
+        unsafe {
+            let a = *$s.get_unchecked(i);
+            let b = *$s.get_unchecked(j);
+            *$s.get_unchecked_mut(i) = b;
+            *$s.get_unchecked_mut(j) = a;
+        }
+    }};
+}
+
+macro_rules! prga_step {
+    ($s:expr, $pi:expr, $pj:expr) => {{
+        $pi = $pi.wrapping_add(1);
+        let pi = $pi as usize;
+        $pj = $pj.wrapping_add(unsafe { *$s.get_unchecked(pi) });
+        let pj = $pj as usize;
+        unsafe {
+            let a = *$s.get_unchecked(pi);
+            let b = *$s.get_unchecked(pj);
+            *$s.get_unchecked_mut(pi) = b;
+            *$s.get_unchecked_mut(pj) = a;
+            *$s.get_unchecked(a.wrapping_add(b) as usize)
+        }
+    }};
+}
+
 #[inline]
 fn rc4_k_bytes(key: &[u8; 256]) -> [u8; 32] {
     let mut s = [0u8; 256];
@@ -72,6 +115,74 @@ fn rc4_k_bytes(key: &[u8; 256]) -> [u8; 32] {
     out
 }
 
+/// Four independent RC4 streams. Lanes share `pool` and `t1`; only `t2` differs.
+/// A single core can overlap the four dependency chains.
+#[inline(never)]
+fn rc4_k_bytes4(pool: &[u8; 256], t1: u64, t2: [u64; 4]) -> [[u8; 32]; 4] {
+    let t1b = (t1 as u32).to_le_bytes();
+    let t2b = [
+        (t2[0] as u32).to_le_bytes(),
+        (t2[1] as u32).to_le_bytes(),
+        (t2[2] as u32).to_le_bytes(),
+        (t2[3] as u32).to_le_bytes(),
+    ];
+
+    let mut s0 = IDENTITY_S;
+    let mut s1 = IDENTITY_S;
+    let mut s2 = IDENTITY_S;
+    let mut s3 = IDENTITY_S;
+    let mut j0 = 0u8;
+    let mut j1 = 0u8;
+    let mut j2 = 0u8;
+    let mut j3 = 0u8;
+
+    for i in 0..4 {
+        let kb = pool[i] ^ t1b[i];
+        ksa_step!(&mut s0, j0, i, kb);
+        ksa_step!(&mut s1, j1, i, kb);
+        ksa_step!(&mut s2, j2, i, kb);
+        ksa_step!(&mut s3, j3, i, kb);
+    }
+    for i in 4..8 {
+        let b = pool[i];
+        let o = i - 4;
+        ksa_step!(&mut s0, j0, i, b ^ t2b[0][o]);
+        ksa_step!(&mut s1, j1, i, b ^ t2b[1][o]);
+        ksa_step!(&mut s2, j2, i, b ^ t2b[2][o]);
+        ksa_step!(&mut s3, j3, i, b ^ t2b[3][o]);
+    }
+    for i in 8..256 {
+        let kb = pool[i];
+        ksa_step!(&mut s0, j0, i, kb);
+        ksa_step!(&mut s1, j1, i, kb);
+        ksa_step!(&mut s2, j2, i, kb);
+        ksa_step!(&mut s3, j3, i, kb);
+    }
+
+    let mut o0 = [0u8; 32];
+    let mut o1 = [0u8; 32];
+    let mut o2 = [0u8; 32];
+    let mut o3 = [0u8; 32];
+    let (mut p0, mut q0) = (0u8, 0u8);
+    let (mut p1, mut q1) = (0u8, 0u8);
+    let (mut p2, mut q2) = (0u8, 0u8);
+    let (mut p3, mut q3) = (0u8, 0u8);
+    for n in 0..33 {
+        let b0 = prga_step!(&mut s0, p0, q0);
+        let b1 = prga_step!(&mut s1, p1, q1);
+        let b2 = prga_step!(&mut s2, p2, q2);
+        let b3 = prga_step!(&mut s3, p3, q3);
+        if n == 0 {
+            continue;
+        }
+        o0[n - 1] = b0;
+        o1[n - 1] = b1;
+        o2[n - 1] = b2;
+        o3[n - 1] = b3;
+    }
+    [o0, o1, o2, o3]
+}
+
 #[inline]
 fn mod_n_minus_1(bytes: [u8; 32]) -> [u8; 32] {
     if bytes < N_MINUS_1 {
@@ -93,20 +204,36 @@ fn mod_n_minus_1(bytes: [u8; 32]) -> [u8; 32] {
 }
 
 #[inline(always)]
-pub fn k_from_with_pool(mut pool: [u8; 256], t1: u64, t2: u64) -> [u8; 32] {
-    xor_seed_int(&mut pool, t1, 0);
-    xor_seed_int(&mut pool, t2, 4);
-    let mut r = mod_n_minus_1(rc4_k_bytes(&pool));
+fn finish_k(raw: [u8; 32]) -> [u8; 32] {
+    let mut r = mod_n_minus_1(raw);
     let mut carry = 1u16;
     for i in (0..32).rev() {
-        let s = r[i] as u16 + carry;
-        r[i] = (s & 0xFF) as u8;
-        carry = s >> 8;
+        let sum = r[i] as u16 + carry;
+        r[i] = (sum & 0xFF) as u8;
+        carry = sum >> 8;
         if carry == 0 {
             break;
         }
     }
     r
+}
+
+#[inline(always)]
+pub fn k_from_with_pool(mut pool: [u8; 256], t1: u64, t2: u64) -> [u8; 32] {
+    xor_seed_int(&mut pool, t1, 0);
+    xor_seed_int(&mut pool, t2, 4);
+    finish_k(rc4_k_bytes(&pool))
+}
+
+#[inline(never)]
+pub fn k_from_with_pool4(pool: &[u8; 256], t1: u64, t2: [u64; 4]) -> [[u8; 32]; 4] {
+    let raw = rc4_k_bytes4(pool, t1, t2);
+    [
+        finish_k(raw[0]),
+        finish_k(raw[1]),
+        finish_k(raw[2]),
+        finish_k(raw[3]),
+    ]
 }
 
 pub fn decimal_to_bytes32(s: &str) -> [u8; 32] {
@@ -137,7 +264,8 @@ pub fn decimal_to_bytes32(s: &str) -> [u8; 32] {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_pool_lcg, decimal_to_bytes32, k_from_with_pool};
+    use super::{build_pool_lcg, decimal_to_bytes32, k_from_with_pool, k_from_with_pool4};
+    use std::hint::black_box;
 
     #[test]
     fn known_k_vector() {
@@ -150,5 +278,64 @@ mod tests {
             "77247748162685796795114933782076509477039801169580166410346076439798910650135",
         );
         assert_eq!(k, expected);
+    }
+
+    #[test]
+    fn x4_matches_scalar() {
+        let pool = build_pool_lcg(1_357_547_742_969_009);
+        let t1 = 1_357_547_742_973u64;
+        let samples = [
+            1_357_547_742_975u64,
+            1_357_547_742_976,
+            0,
+            u64::MAX,
+            200,
+            399,
+        ];
+        for base in samples {
+            let t2 = [base, base.wrapping_add(1), base.wrapping_add(2), base.wrapping_add(3)];
+            let got = k_from_with_pool4(&pool, t1, t2);
+            for i in 0..4 {
+                assert_eq!(got[i], k_from_with_pool(pool, t1, t2[i]), "t2={}", t2[i]);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn speed_x4() {
+        let pool = build_pool_lcg(1_357_547_742_969_009);
+        let t1 = 1_357_547_742_973u64;
+        let n = 1_600_000u64;
+        let start = std::time::Instant::now();
+        let mut acc = 0u8;
+        for i in 0..n {
+            let k = k_from_with_pool(pool, t1, t1.wrapping_add(i));
+            acc ^= black_box(k)[0];
+        }
+        let scalar = start.elapsed();
+        let start = std::time::Instant::now();
+        let mut i = 0u64;
+        while i < n {
+            let t2 = [
+                t1.wrapping_add(i),
+                t1.wrapping_add(i + 1),
+                t1.wrapping_add(i + 2),
+                t1.wrapping_add(i + 3),
+            ];
+            let ks = k_from_with_pool4(&pool, t1, t2);
+            for k in ks {
+                acc ^= black_box(k)[0];
+            }
+            i += 4;
+        }
+        let wide = start.elapsed();
+        black_box(acc);
+        eprintln!(
+            "scalar {:.2} M/s | x4 {:.2} M/s | {:.2}x",
+            n as f64 / scalar.as_secs_f64() / 1e6,
+            n as f64 / wide.as_secs_f64() / 1e6,
+            scalar.as_secs_f64() / wide.as_secs_f64()
+        );
     }
 }
