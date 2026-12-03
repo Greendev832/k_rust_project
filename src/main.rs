@@ -17,8 +17,8 @@ use std::sync::{mpsc, Arc};
 use std::time::Instant;
 
 const LOG_INTERVAL_SECS: u64 = 60;
-const BATCH_SIZE: usize = 300000;
-const _: () = assert!(BATCH_SIZE % 4 == 0);
+const BATCH_SIZE: usize = 500000;
+const _: () = assert!(BATCH_SIZE % 2 == 0);
 const MEM_LIMIT_MB: u64 = 8 * 1024;
 
 #[derive(Debug, Deserialize)]
@@ -132,6 +132,51 @@ fn flush_progress(
     }
 }
 
+/// One worker per physical core. SMT plus a multi-lane RC4 shares the same
+/// store ports and pushes the package into a lower clock.
+fn init_worker_threads() -> usize {
+    let n = physical_core_count();
+    match rayon::ThreadPoolBuilder::new().num_threads(n).build_global() {
+        Ok(()) => n,
+        Err(_) => rayon::current_num_threads(),
+    }
+}
+
+fn physical_core_count() -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        let mut ids = std::collections::BTreeSet::new();
+        let Ok(cpus) = std::fs::read_dir("/sys/devices/system/cpu") else {
+            return logical_cpus();
+        };
+        for ent in cpus.flatten() {
+            let name = ent.file_name();
+            let name = name.to_string_lossy();
+            if !name.starts_with("cpu") || !name[3..].bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let core = std::fs::read_to_string(ent.path().join("topology/core_id"));
+            let pkg = std::fs::read_to_string(ent.path().join("topology/physical_package_id"));
+            if let (Ok(core), Ok(pkg)) = (core, pkg) {
+                ids.insert((pkg.trim().to_owned(), core.trim().to_owned()));
+            }
+        }
+        if ids.is_empty() {
+            logical_cpus()
+        } else {
+            ids.len()
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        logical_cpus()
+    }
+}
+
+fn logical_cpus() -> usize {
+    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
+}
+
 fn main() {
     let _lock = match InstanceLock::acquire() {
         Ok(l) => l,
@@ -157,8 +202,8 @@ fn main() {
     println!("INFO: GPU self-test PASSED\n");
 
     let targets = load_targets("tar_addresses.json");
-    let thread_count = rayon::current_num_threads();
-    println!("INFO: Rayon threads: {}", thread_count);
+    let thread_count = init_worker_threads();
+    println!("INFO: Rayon threads: {} (physical cores)", thread_count);
 
     let cp_initial = Checkpoint::load();
     if cp_initial.current.is_some() || !cp_initial.completed_labels.is_empty() {
@@ -463,18 +508,16 @@ fn main() {
                                     }
                                     true
                                 };
-                                if t2_end - t2_off >= 4 {
-                                    let produced = kgen::k_from_with_pool4(
+                                if t2_end - t2_off >= 2 {
+                                    let produced = kgen::k_from_with_pool2(
                                         &base_pool,
                                         t1,
                                         [
                                             t1.wrapping_add(t2_off),
                                             t1.wrapping_add(t2_off + 1),
-                                            t1.wrapping_add(t2_off + 2),
-                                            t1.wrapping_add(t2_off + 3),
                                         ],
                                     );
-                                    t2_off += 4;
+                                    t2_off += 2;
                                     for k in produced {
                                         if !emit(k) {
                                             return local;

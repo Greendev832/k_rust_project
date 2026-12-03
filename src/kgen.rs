@@ -183,6 +183,51 @@ fn rc4_k_bytes4(pool: &[u8; 256], t1: u64, t2: [u64; 4]) -> [[u8; 32]; 4] {
     [o0, o1, o2, o3]
 }
 
+/// Two lanes. On a 16-core part running every SMT thread, four lanes raise package power
+/// and the sustained clocks fall. Two lanes hide the RC4 dependency with less port pressure.
+#[inline(never)]
+fn rc4_k_bytes2(pool: &[u8; 256], t1: u64, t2: [u64; 2]) -> [[u8; 32]; 2] {
+    let t1b = (t1 as u32).to_le_bytes();
+    let t2b = [(t2[0] as u32).to_le_bytes(), (t2[1] as u32).to_le_bytes()];
+
+    let mut s0 = IDENTITY_S;
+    let mut s1 = IDENTITY_S;
+    let mut j0 = 0u8;
+    let mut j1 = 0u8;
+
+    for i in 0..4 {
+        let kb = pool[i] ^ t1b[i];
+        ksa_step!(&mut s0, j0, i, kb);
+        ksa_step!(&mut s1, j1, i, kb);
+    }
+    for i in 4..8 {
+        let b = pool[i];
+        let o = i - 4;
+        ksa_step!(&mut s0, j0, i, b ^ t2b[0][o]);
+        ksa_step!(&mut s1, j1, i, b ^ t2b[1][o]);
+    }
+    for i in 8..256 {
+        let kb = pool[i];
+        ksa_step!(&mut s0, j0, i, kb);
+        ksa_step!(&mut s1, j1, i, kb);
+    }
+
+    let mut o0 = [0u8; 32];
+    let mut o1 = [0u8; 32];
+    let (mut p0, mut q0) = (0u8, 0u8);
+    let (mut p1, mut q1) = (0u8, 0u8);
+    for n in 0..33 {
+        let b0 = prga_step!(&mut s0, p0, q0);
+        let b1 = prga_step!(&mut s1, p1, q1);
+        if n == 0 {
+            continue;
+        }
+        o0[n - 1] = b0;
+        o1[n - 1] = b1;
+    }
+    [o0, o1]
+}
+
 #[inline]
 fn mod_n_minus_1(bytes: [u8; 32]) -> [u8; 32] {
     if bytes < N_MINUS_1 {
@@ -236,6 +281,12 @@ pub fn k_from_with_pool4(pool: &[u8; 256], t1: u64, t2: [u64; 4]) -> [[u8; 32]; 
     ]
 }
 
+#[inline(never)]
+pub fn k_from_with_pool2(pool: &[u8; 256], t1: u64, t2: [u64; 2]) -> [[u8; 32]; 2] {
+    let raw = rc4_k_bytes2(pool, t1, t2);
+    [finish_k(raw[0]), finish_k(raw[1])]
+}
+
 pub fn decimal_to_bytes32(s: &str) -> [u8; 32] {
     let s = s.trim();
     let mut r = [0u8; 32];
@@ -264,7 +315,9 @@ pub fn decimal_to_bytes32(s: &str) -> [u8; 32] {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_pool_lcg, decimal_to_bytes32, k_from_with_pool, k_from_with_pool4};
+    use super::{
+        build_pool_lcg, decimal_to_bytes32, k_from_with_pool, k_from_with_pool2, k_from_with_pool4,
+    };
     use std::hint::black_box;
 
     #[test]
@@ -298,6 +351,9 @@ mod tests {
             for i in 0..4 {
                 assert_eq!(got[i], k_from_with_pool(pool, t1, t2[i]), "t2={}", t2[i]);
             }
+            let pair = k_from_with_pool2(&pool, t1, [t2[0], t2[1]]);
+            assert_eq!(pair[0], k_from_with_pool(pool, t1, t2[0]));
+            assert_eq!(pair[1], k_from_with_pool(pool, t1, t2[1]));
         }
     }
 
@@ -330,10 +386,22 @@ mod tests {
             i += 4;
         }
         let wide = start.elapsed();
+        let start = std::time::Instant::now();
+        let mut i = 0u64;
+        while i < n {
+            let ks = k_from_with_pool2(&pool, t1, [t1.wrapping_add(i), t1.wrapping_add(i + 1)]);
+            for k in ks {
+                acc ^= black_box(k)[0];
+            }
+            i += 2;
+        }
+        let two = start.elapsed();
         black_box(acc);
         eprintln!(
-            "scalar {:.2} M/s | x4 {:.2} M/s | {:.2}x",
+            "scalar {:.2} M/s | x2 {:.2} M/s ({:.2}x) | x4 {:.2} M/s ({:.2}x)",
             n as f64 / scalar.as_secs_f64() / 1e6,
+            n as f64 / two.as_secs_f64() / 1e6,
+            scalar.as_secs_f64() / two.as_secs_f64(),
             n as f64 / wide.as_secs_f64() / 1e6,
             scalar.as_secs_f64() / wide.as_secs_f64()
         );
