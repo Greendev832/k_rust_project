@@ -12,7 +12,7 @@ use k_rust_project::result::{ResultWriter, RESULT_FILE};
 use serde::Deserialize;
 use k_rust_project::signal;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Instant;
 
@@ -631,8 +631,6 @@ fn main() {
 
         let resumed_arc = Arc::new(resumed);
 
-        // One batch is 128MB. Depth 6 keeps three lanes fed without holding gigabytes.
-        let (batch_tx, batch_rx) = mpsc::sync_channel::<GpuBatch>(6);
         // Matches are rare. An unbounded channel cannot stall the GPU thread
         // while the main thread is still joining it.
         let (match_tx, match_rx) = mpsc::channel::<GpuResult>();
@@ -641,6 +639,9 @@ fn main() {
         let mut lanes: Vec<Arc<GpuCtx>> = vec![Arc::clone(&gpu)];
         lanes.extend(extra_gpus.iter().cloned());
         let nlanes = lanes.len();
+        // A block stays on one lane, and that block's thread sends there
+        // directly. One shared queue blocked every lane whenever a single
+        // lane's two batches were full, so the other SMs went idle.
         let mut lane_tx = Vec::with_capacity(nlanes);
         let mut lane_rx = Vec::with_capacity(nlanes);
         for _ in 0..nlanes {
@@ -648,26 +649,8 @@ fn main() {
             lane_tx.push(tx);
             lane_rx.push(rx);
         }
-        let router = std::thread::spawn(move || {
-            let mut assign: HashMap<u64, usize> = HashMap::new();
-            let mut next_lane = 0usize;
-            while let Ok(batch) = batch_rx.recv() {
-                let lane = if let Some(&lane) = assign.get(&batch.block_start) {
-                    lane
-                } else {
-                    let lane = next_lane % nlanes;
-                    next_lane = next_lane.wrapping_add(1);
-                    assign.insert(batch.block_start, lane);
-                    lane
-                };
-                if batch.is_last {
-                    assign.remove(&batch.block_start);
-                }
-                if lane_tx[lane].send(batch).is_err() {
-                    break;
-                }
-            }
-        });
+        let lane_txs = &lane_tx;
+        let next_lane = AtomicUsize::new(0);
         // Reuse the 64MB scalar and key buffers. A fresh allocation faults
         // 128MB per batch and leaves a lane with nothing to multiply.
         let (scalar_tx, scalar_rx) = mpsc::sync_channel::<Vec<u8>>(16);
@@ -699,7 +682,6 @@ fn main() {
         let progress_start = start;
         let total_base = shared_cp.snapshot().total_computed;
 
-        let batch_tx_ref = &batch_tx;
         let progress_ref = &progress;
         let last_log_ref = &last_log;
         let blocks_done_ref = &blocks_done;
@@ -737,6 +719,7 @@ fn main() {
                 if resumed_ref.contains(b.start) {
                     return 0;
                 }
+                let lane_tx = &lane_txs[next_lane.fetch_add(1, Ordering::Relaxed) % nlanes];
 
                 let mut local: u64 = 0;
                 let mut unflushed: u64 = 0;
@@ -794,7 +777,7 @@ fn main() {
                                             blocks_total,
                                         );
                                         unflushed = 0;
-                                        if batch_tx_ref.send(batch).is_err() {
+                                        if lane_tx.send(batch).is_err() {
                                             return false;
                                         }
                                     }
@@ -840,7 +823,7 @@ fn main() {
                             scalars: std::mem::take(&mut scalars),
                             ks: std::mem::take(&mut ks),
                         };
-                        let _ = batch_tx_ref.send(batch);
+                        let _ = lane_tx.send(batch);
                     }
                     flush_progress(
                         unflushed,
@@ -872,7 +855,7 @@ fn main() {
                         scalars: std::mem::take(&mut scalars),
                         ks: std::mem::take(&mut ks),
                     };
-                    if batch_tx_ref.send(batch).is_err() {
+                    if lane_tx.send(batch).is_err() {
                         flush_progress(
                             unflushed,
                             progress_ref,
@@ -898,7 +881,7 @@ fn main() {
             })
             .sum();
 
-        drop(batch_tx);
+        drop(lane_tx);
 
         let mut gpu_out = GpuWorkerOut {
             processed: 0,
@@ -911,7 +894,6 @@ fn main() {
                     gpu_out.unrecoverable |= part.unrecoverable;
                 }
                 Err(_) => {
-                    let _ = router.join();
                     let _ = apply_handle.join();
                     eprintln!("ERROR: GPU worker panicked — flushing checkpoint and exiting");
                     shared_cp.mark_dirty();
@@ -920,7 +902,6 @@ fn main() {
                 }
             }
         }
-        let _ = router.join();
         let (ok_blocks, gpu_fail_blocks, abandoned_blocks) = match apply_handle.join() {
             Ok(v) => v,
             Err(_) => {
