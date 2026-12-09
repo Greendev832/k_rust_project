@@ -591,8 +591,10 @@ fn main() {
         let t1_end: u64 = 110;
         let (t2_start, t2_end) = if speed == 1 {
             (20u64, 100u64)
+        } else if speed == 2 {
+            (169u64, 200u64)
         } else {
-            (200u64, 400u64)
+            (169u64, 400u64)
         };
         let start_time_base = end_time - temp_ms;
         let start = Instant::now();
