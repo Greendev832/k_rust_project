@@ -10,7 +10,7 @@ fn main() {
     match target_os.as_str() {
         "linux" => {
             println!("cargo:rustc-link-lib=dylib=ufsecp");
-            println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/lib");
+            println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/lib:$ORIGIN/../../lib:$ORIGIN");
             println!("cargo:rerun-if-changed=lib/libufsecp.so");
         }
         "macos" => {
