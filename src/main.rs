@@ -593,6 +593,10 @@ fn main() {
             (20u64, 100u64)
         } else if speed == 2 {
             (169u64, 200u64)
+        } else if speed == 3 {
+            (120u64, 169u64)
+        } else if speed == 4 {
+            (400u64, 500u64)
         } else {
             (169u64, 400u64)
         };
